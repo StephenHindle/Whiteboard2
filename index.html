@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Idea Board</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Source+Serif+4:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<!-- ============================================================
+     FIREBASE SETUP — read this before anything else
+     ============================================================
+     1. Go to https://console.firebase.google.com and create a free project.
+     2. In the project, click "Build > Firestore Database" > Create database
+        (start in "test mode" for a classroom tool — see note near the bottom
+        of this file about locking it down later).
+     3. Click the gear icon > Project settings > scroll to "Your apps" >
+        click the "</>" (web) icon > register the app.
+     4. Copy the firebaseConfig object it gives you and paste it below,
+        replacing the placeholder values.
+     ============================================================ -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
+  import {
+    getFirestore, collection, addDoc, deleteDoc, doc,
+    onSnapshot, query, orderBy, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
+
+  // ---- PASTE YOUR FIREBASE CONFIG HERE ----
+  // Import the functions you need from the SDKs you need
+// TODO: Add SDKs for Firebase products that you want to use
+// https://firebase.google.com/docs/web/setup#available-libraries
+
+// Your web app's Firebase configuration
+const firebaseConfig = {
+  apiKey: "AIzaSyAcOjiqsqh5ur5l99xrNxpUFekXtmtJoPk",
+  authDomain: "interactive-board-627b5.firebaseapp.com",
+  projectId: "interactive-board-627b5",
+  storageBucket: "interactive-board-627b5.firebasestorage.app",
+  messagingSenderId: "421189299491",
+  appId: "1:421189299491:web:71e9ab56b3fcd86a4d7096"
+};
+
+// Initialize Firebase
+const app = initializeApp(firebaseConfig);
+  };
+  // ------------------------------------------
+
+  // ============================================================
+  // TOPICS — edit this list to set the discussion prompts.
+  // "id" must be unique and should never change once students
+  // have posted under it (it's how comments are filed).
+  // ============================================================
+  const TOPICS = [
+    { id: "Question 1", label: "Answer Question 1" },
+    { id: "Question 2", label: "Answer Question 2" },
+    { id: "Question 3", label: "Answer Question 3" }
+  ];
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+  const commentsRef = collection(db, "comments");
+
+  const STUDENT_KEY = "ideaboard_student_id";
+  const NAME_KEY = "ideaboard_student_name";
+
+  function getStudentId() {
+    let id = localStorage.getItem(STUDENT_KEY);
+    if (!id) {
+      id = "s_" + Math.random().toString(36).slice(2, 11);
+      localStorage.setItem(STUDENT_KEY, id);
+    }
+    return id;
+  }
+
+  const state = {
+    studentId: getStudentId(),
+    name: localStorage.getItem(NAME_KEY) || "",
+    activeTopic: TOPICS[0]?.id || null,
+    comments: {}, // topicId -> array of comment docs
+  };
+
+  function escapeHtml(str) {
+    const d = document.createElement("div");
+    d.textContent = str;
+    return d.innerHTML;
+  }
+
+  function timeAgo(ts) {
+    if (!ts) return "just now";
+    const seconds = Math.floor((Date.now() - ts) / 1000);
+    if (seconds < 45) return "just now";
+    const mins = Math.floor(seconds / 60);
+    if (mins < 60) return mins + "m ago";
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return hrs + "h ago";
+    const days = Math.floor(hrs / 24);
+    return days + "d ago";
+  }
+
+  function render() {
+    const root = document.getElementById("root");
+
+    if (!state.name) {
+      root.innerHTML = `
+        <div class="name-gate">
+          <div class="name-card">
+            <p class="eyebrow">Before you post</p>
+            <h1>What should we call you?</h1>
+            <p class="hint">This is shown next to your comments on the board. Just first names or initials work fine.</p>
+            <form id="name-form">
+              <input id="name-input" type="text" maxlength="30" placeholder="e.g. Sam" autocomplete="off" required />
+              <button type="submit">Join the board</button>
+            </form>
+          </div>
+        </div>`;
+      document.getElementById("name-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        const val = document.getElementById("name-input").value.trim();
+        if (!val) return;
+        state.name = val;
+        localStorage.setItem(NAME_KEY, val);
+        render();
+      });
+      return;
+    }
+
+    const tabsHtml = TOPICS.map(t => `
+      <button class="tab ${t.id === state.activeTopic ? 'active' : ''}" data-topic="${t.id}">
+        ${escapeHtml(t.label)}
+      </button>`).join("");
+
+    const activeComments = (state.comments[state.activeTopic] || []);
+    const cardsHtml = activeComments.length
+      ? activeComments.map(c => cardHtml(c)).join("")
+      : `<div class="empty">No comments yet on this topic — be the first to pin one.</div>`;
+
+    root.innerHTML = `
+      <header class="board-header">
+        <div>
+          <p class="eyebrow">Shared idea board</p>
+          <h1>Post a comment, see it appear instantly</h1>
+        </div>
+        <div class="whoami">Posting as <strong>${escapeHtml(state.name)}</strong> <button id="change-name" class="link-btn">not you?</button></div>
+      </header>
+
+      <nav class="tabs">${tabsHtml}</nav>
+
+      <form id="comment-form" class="composer">
+        <textarea id="comment-input" maxlength="300" rows="2" placeholder="Add a comment under this topic…" required></textarea>
+        <div class="composer-row">
+          <span id="char-count" class="char-count">300 left</span>
+          <button type="submit">Pin it</button>
+        </div>
+      </form>
+
+      <div class="board" id="board">${cardsHtml}</div>
+    `;
+
+    document.querySelectorAll(".tab").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.activeTopic = btn.dataset.topic;
+        render();
+      });
+    });
+
+    document.getElementById("change-name").addEventListener("click", () => {
+      state.name = "";
+      localStorage.removeItem(NAME_KEY);
+      render();
+    });
+
+    const input = document.getElementById("comment-input");
+    const count = document.getElementById("char-count");
+    input.addEventListener("input", () => {
+      count.textContent = (300 - input.value.length) + " left";
+    });
+
+    document.getElementById("comment-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = input.value.trim();
+      if (!text) return;
+      input.disabled = true;
+      try {
+        await addDoc(commentsRef, {
+          topicId: state.activeTopic,
+          text,
+          author: state.name,
+          studentId: state.studentId,
+          createdAt: serverTimestamp(),
+        });
+        input.value = "";
+        count.textContent = "300 left";
+      } catch (err) {
+        alert("Couldn't post that comment — check your connection and try again.");
+        console.error(err);
+      }
+      input.disabled = false;
+      input.focus();
+    });
+
+    document.querySelectorAll(".delete-btn").forEach(btn => {
+      btn.addEventListener("click", async () => {
+        if (!confirm("Remove this comment?")) return;
+        try {
+          await deleteDoc(doc(db, "comments", btn.dataset.id));
+        } catch (err) {
+          alert("Couldn't remove that comment.");
+          console.error(err);
+        }
+      });
+    });
+  }
+
+  function cardHtml(c) {
+    const mine = c.studentId === state.studentId;
+    const ts = c.createdAt?.toMillis ? c.createdAt.toMillis() : null;
+    return `
+      <div class="card">
+        <div class="pin"></div>
+        <p class="card-text">${escapeHtml(c.text)}</p>
+        <div class="card-meta">
+          <span class="author">${escapeHtml(c.author || "Anonymous")}</span>
+          <span class="dot">·</span>
+          <span class="time" data-ts="${ts || ''}">${timeAgo(ts)}</span>
+          ${mine ? `<button class="delete-btn" data-id="${c.id}" title="Remove your comment">remove</button>` : ""}
+        </div>
+      </div>`;
+  }
+
+  // Live listener: refiles every incoming snapshot into per-topic arrays.
+  const q = query(commentsRef, orderBy("createdAt", "desc"));
+  onSnapshot(q, (snapshot) => {
+    const byTopic = {};
+    snapshot.forEach(docSnap => {
+      const data = docSnap.data();
+      const list = byTopic[data.topicId] || (byTopic[data.topicId] = []);
+      list.push({ id: docSnap.id, ...data });
+    });
+    state.comments = byTopic;
+    render();
+  }, (err) => {
+    console.error("Firestore listener error:", err);
+    document.getElementById("root").innerHTML =
+      `<div class="error-state">Couldn't connect to the board. Check the Firebase config at the top of this file.</div>`;
+  });
+
+  // Refresh relative timestamps every 30s without waiting for new data.
+  setInterval(() => {
+    document.querySelectorAll(".time").forEach(el => {
+      const ts = Number(el.dataset.ts);
+      if (ts) el.textContent = timeAgo(ts);
+    });
+  }, 30000);
+
+  render();
+</script>
+
+<style>
+  :root {
+    --ink: #24344A;
+    --ink-soft: #4C5E75;
+    --paper: #FAF8F3;
+    --paper-line: #E4DFD3;
+    --card: #FFFDF8;
+    --ochre: #C1892E;
+    --pine: #3C6E5D;
+    --danger: #A6432F;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background:
+      linear-gradient(var(--paper-line) 1px, transparent 1px) 0 0 / 100% 32px,
+      var(--paper);
+    color: var(--ink);
+    font-family: 'Inter', sans-serif;
+    min-height: 100vh;
+  }
+
+  #root { max-width: 960px; margin: 0 auto; padding: 32px 24px 64px; }
+
+  .eyebrow {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ochre);
+    margin: 0 0 6px;
+  }
+
+  .board-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+
+  .board-header h1 {
+    font-family: 'Source Serif 4', serif;
+    font-weight: 600;
+    font-size: 28px;
+    margin: 0;
+    line-height: 1.25;
+  }
+
+  .whoami {
+    font-size: 14px;
+    color: var(--ink-soft);
+  }
+
+  .link-btn {
+    background: none;
+    border: none;
+    color: var(--pine);
+    text-decoration: underline;
+    cursor: pointer;
+    font-size: 13px;
+    padding: 0;
+    margin-left: 4px;
+  }
+
+  .tabs {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+  }
+
+  .tab {
+    font-family: 'Inter', sans-serif;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 9px 16px;
+    border-radius: 999px;
+    border: 1px solid var(--paper-line);
+    background: var(--card);
+    color: var(--ink-soft);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+
+  .tab:hover { border-color: var(--ochre); }
+
+  .tab.active {
+    background: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+  }
+
+  .composer {
+    background: var(--card);
+    border: 1px solid var(--paper-line);
+    border-radius: 12px;
+    padding: 14px;
+    margin-bottom: 28px;
+  }
+
+  .composer textarea {
+    width: 100%;
+    border: none;
+    resize: vertical;
+    font-family: 'Inter', sans-serif;
+    font-size: 15px;
+    color: var(--ink);
+    outline: none;
+    min-height: 44px;
+  }
+
+  .composer-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 8px;
+  }
+
+  .char-count {
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 12px;
+    color: var(--ink-soft);
+  }
+
+  .composer button, .name-card button {
+    background: var(--pine);
+    color: white;
+    border: none;
+    padding: 10px 20px;
+    border-radius: 8px;
+    font-family: 'Inter', sans-serif;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    transition: transform 0.1s ease, background 0.15s ease;
+  }
+
+  .composer button:hover, .name-card button:hover { background: #2f5a4c; }
+  .composer button:active, .name-card button:active { transform: scale(0.97); }
+
+  .board {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 18px;
+  }
+
+  .card {
+    position: relative;
+    background: var(--card);
+    border: 1px solid var(--paper-line);
+    border-radius: 3px;
+    padding: 20px 16px 14px;
+    box-shadow: 0 3px 8px rgba(36, 52, 74, 0.08);
+    transform: rotate(var(--tilt, -0.6deg));
+  }
+
+  .board .card:nth-child(3n) { --tilt: 0.7deg; }
+  .board .card:nth-child(3n+1) { --tilt: -0.9deg; }
+  .board .card:nth-child(3n+2) { --tilt: 0.3deg; }
+
+  .pin {
+    position: absolute;
+    top: -6px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--ochre);
+    box-shadow: 0 2px 3px rgba(0,0,0,0.25);
+  }
+
+  .card-text {
+    font-size: 15px;
+    line-height: 1.5;
+    margin: 4px 0 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .card-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11.5px;
+    color: var(--ink-soft);
+  }
+
+  .card-meta .author { font-weight: 500; color: var(--ink); }
+  .card-meta .dot { opacity: 0.5; }
+
+  .delete-btn {
+    margin-left: auto;
+    background: none;
+    border: none;
+    color: var(--danger);
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+    text-decoration: underline;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .empty {
+    grid-column: 1 / -1;
+    text-align: center;
+    color: var(--ink-soft);
+    font-size: 14px;
+    padding: 40px 0;
+    border: 1px dashed var(--paper-line);
+    border-radius: 12px;
+  }
+
+  .error-state {
+    max-width: 500px;
+    margin: 80px auto;
+    text-align: center;
+    color: var(--danger);
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 14px;
+  }
+
+  .name-gate {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 80vh;
+  }
+
+  .name-card {
+    background: var(--card);
+    border: 1px solid var(--paper-line);
+    border-radius: 12px;
+    padding: 32px;
+    max-width: 380px;
+    text-align: center;
+    box-shadow: 0 6px 20px rgba(36, 52, 74, 0.08);
+  }
+
+  .name-card h1 {
+    font-family: 'Source Serif 4', serif;
+    font-size: 24px;
+    margin: 0 0 8px;
+  }
+
+  .name-card .hint {
+    font-size: 13.5px;
+    color: var(--ink-soft);
+    margin-bottom: 18px;
+  }
+
+  .name-card form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .name-card input {
+    padding: 10px 12px;
+    border: 1px solid var(--paper-line);
+    border-radius: 8px;
+    font-size: 15px;
+    font-family: 'Inter', sans-serif;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card { transform: none !important; }
+  }
+</style>
+</head>
+<body>
+  <div id="root"></div>
+</body>
+</html>
